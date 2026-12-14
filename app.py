@@ -16,6 +16,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from spotibaixa import motor_ytdlp
 from spotibaixa.baixador import Opcoes, Trabalho
+from spotibaixa.ia import BuscaIA, ErroIA, nome_provedor
 from spotibaixa.spotify import ErroSpotify, eh_link_spotify, ler_link, ler_texto
 
 try:
@@ -64,11 +65,12 @@ class App:
         self.trabalho: Trabalho | None = None
         self.pronto_ytdlp = threading.Event()
         self.cfg = ler_config()
+        self._texto_lido = None
         DADOS.mkdir(parents=True, exist_ok=True)
         self.logf = open(LOG, "w", encoding="utf-8")
 
         raiz.title(f"SpotiBaixa {VERSAO}")
-        raiz.geometry("920x680")
+        raiz.geometry("920x730")
         raiz.minsize(760, 520)
         raiz.configure(bg=FUNDO)
         ico = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "icone.ico"
@@ -111,6 +113,12 @@ class App:
                     font=("Segoe UI Semibold", 11), padding=(18, 8))
         s.map("Destaque.TButton", background=[("active", "#2dd4bf"), ("disabled", "#1f3a37")])
         s.configure("TEntry", padding=5, insertcolor=TEXTO)
+        s.configure("TCheckbutton", background=FUNDO, foreground=TEXTO, indicatorbackground=CARTAO,
+                    indicatorforeground=DESTAQUE)
+        s.map("TCheckbutton", background=[("active", FUNDO)],
+              indicatorbackground=[("selected", CARTAO), ("active", "#232733")])
+        s.configure("Ok.TLabel", foreground="#5eead4")
+        s.configure("Erro.TLabel", foreground="#f87171")
         s.configure("TCombobox", padding=4, arrowcolor=TEXTO)
         s.map("TCombobox", fieldbackground=[("readonly", CARTAO)], foreground=[("readonly", TEXTO)])
         s.configure("TSpinbox", padding=4, arrowcolor=TEXTO)
@@ -132,8 +140,9 @@ class App:
         self.motor_lbl = ttk.Label(topo, text="preparando yt-dlp...", style="Apagado.TLabel")
         self.motor_lbl.pack(side="right")
 
-        ttk.Label(self.r, text="Cole o link do Spotify (playlist, álbum ou música) — ou uma lista "
-                  "\"Artista - Música\", uma por linha:", style="Apagado.TLabel").pack(anchor="w", **pad)
+        ttk.Label(self.r, text="Cole o link do Spotify (playlist, álbum ou música) — ou uma lista, uma por "
+                  "linha: \"Artista - Música\", ou, com a IA ligada, um trecho da letra ou uma descrição:",
+                  style="Apagado.TLabel", wraplength=880).pack(anchor="w", **pad)
         caixa = tk.Frame(self.r, bg="#2a2f3a")
         caixa.pack(fill="x", pady=(4, 8), **pad)
         self.entrada = tk.Text(caixa, height=4, bg=CARTAO, fg=TEXTO, insertbackground=TEXTO,
@@ -168,6 +177,23 @@ class App:
         ttk.Entry(ln, textvariable=self.nome_var).pack(side="left", fill="x", expand=True, padx=6)
         ttk.Label(ln, text="(vem da playlist; pode mudar)", style="Apagado.TLabel").pack(side="left")
 
+        li = ttk.Frame(self.r)
+        li.pack(fill="x", pady=(8, 0), **pad)
+        ttk.Label(li, text="Chave Gemini").pack(side="left")
+        self.chave_ia = tk.StringVar(value=self.cfg.get("chave_ia", ""))
+        self.chave_entry = ttk.Entry(li, textvariable=self.chave_ia, show="•", width=30)
+        self.chave_entry.pack(side="left", padx=6)
+        self.usar_ia = tk.BooleanVar(value=bool(self.cfg.get("usar_ia", True)) and not self.args.sem_ia)
+        ttk.Checkbutton(li, text="Usar IA nas listas digitadas", variable=self.usar_ia,
+                        command=self._salvar_ia).pack(side="left", padx=(4, 8))
+        self.bt_testar = ttk.Button(li, text="Testar chave", command=self.testar_ia)
+        self.bt_testar.pack(side="left")
+        self.ia_lbl = ttk.Label(li, text="", style="Apagado.TLabel")
+        self.ia_lbl.pack(side="left", padx=8)
+        self.chave_ia.trace_add("write", lambda *_: self._mostrar_provedor())
+        self.chave_entry.bind("<FocusOut>", lambda e: self._salvar_ia())
+        self._mostrar_provedor()
+
         bt = ttk.Frame(self.r)
         bt.pack(side="bottom", fill="x", pady=(8, 14), **pad)
         self.bt_baixar = ttk.Button(bt, text="⬇  Baixar tudo", style="Destaque.TButton",
@@ -200,6 +226,62 @@ class App:
         self.tv.tag_configure("ok", foreground="#5eead4")
         self.tv.tag_configure("erro", foreground="#f87171")
 
+
+    # ------------------------------------------------------------ IA
+    def _mostrar_provedor(self):
+        c = self.chave_ia.get().strip()
+        if not c:
+            self.ia_lbl.configure(text="(grátis: aistudio.google.com)", style="Apagado.TLabel")
+        elif nome_provedor(c):
+            self.ia_lbl.configure(text=f"✔ {nome_provedor(c)}", style="Apagado.TLabel")
+        else:
+            self.ia_lbl.configure(text="chave não reconhecida", style="Erro.TLabel")
+
+    def _salvar_ia(self):
+        self.cfg.update(chave_ia=self.chave_ia.get().strip(), usar_ia=bool(self.usar_ia.get()))
+        salvar_config(self.cfg)
+        self.col = None                     # relê a lista com/sem IA
+
+    def _ia_ativa(self) -> bool:
+        return bool(self.usar_ia.get() and self.chave_ia.get().strip())
+
+    def testar_ia(self):
+        self._salvar_ia()
+        chave = self.chave_ia.get().strip()
+        if not chave:
+            messagebox.showinfo("SpotiBaixa", "Cola a chave do Gemini primeiro.\n\n"
+                                "Pega de graça em https://aistudio.google.com/apikey")
+            return
+        self.bt_testar.configure(state="disabled")
+        self.ia_lbl.configure(text="testando...", style="Apagado.TLabel")
+
+        def tarefa():
+            try:
+                r = BuscaIA(chave, DADOS, self.log, self.cfg.get("modelo_ia")).testar()
+                self.fila.put(("teste_ia", True, f"✔ funcionando: {r}"))
+            except Exception as e:  # noqa: BLE001
+                self.fila.put(("teste_ia", False, str(e)))
+        threading.Thread(target=tarefa, daemon=True).start()
+
+    def _ev_teste_ia(self, ok, msg):
+        self.bt_testar.configure(state="normal")
+        self.ia_lbl.configure(text=msg[:40], style="Ok.TLabel" if ok else "Erro.TLabel")
+        self.log(("IA ok: " if ok else "IA com erro: ") + msg)
+        if not ok:
+            messagebox.showerror("SpotiBaixa", msg)
+
+    def _aplicar_ia(self, col):
+        """Troca cada linha digitada pelo 'Artista - Título' que a IA identificou."""
+        ia = BuscaIA(self.chave_ia.get(), DADOS, self.log, self.cfg.get("modelo_ia"))
+        res = ia.resolver([f.nome for f in col.faixas])
+        mudou = 0
+        for f, r in zip(col.faixas, res):
+            f.original = f.nome
+            if r:
+                art, tit = r
+                f.artistas, f.titulo = ([art] if art else []), tit
+                mudou += f.nome != f.original
+        self.log(f"IA: {sum(1 for r in res if r)} de {len(res)} identificadas ({mudou} corrigidas).")
 
     # ------------------------------------------------------------ fila entre threads
     def _bombear(self):
@@ -292,7 +374,14 @@ class App:
                     col = ler_texto(texto, self.nome_var.get().strip() or "Minha lista")
                     if not col.faixas:
                         raise ErroSpotify("Não achei nenhuma música no texto.")
-                self.fila.put(("lido", col, depois))
+                    if self._ia_ativa():
+                        try:
+                            self._aplicar_ia(col)
+                        except ErroIA as e:
+                            self.log(f"IA com erro, seguindo sem ela: {e}")
+                            self.fila.put(("aviso", f"A IA não funcionou, vou buscar do jeito que "
+                                                    f"você digitou.\n\n{e}"))
+                self.fila.put(("lido", col, depois, texto))
             except Exception as e:  # noqa: BLE001
                 self.fila.put(("erro_leitura", str(e)))
         threading.Thread(target=tarefa, daemon=True).start()
@@ -305,14 +394,21 @@ class App:
         else:
             self.fechar()
 
-    def _ev_lido(self, col, depois):
+    def _ev_aviso(self, msg):
+        if not self.args.fechar:
+            messagebox.showwarning("SpotiBaixa", msg)
+
+    def _ev_lido(self, col, depois, texto=None):
         self.col = col
+        self._texto_lido = texto
         if not self.nome_var.get().strip() or col.tipo != "lista":
             if not (self.args.nome and self.nome_var.get().strip()):
                 self.nome_var.set(col.nome)
         self.tv.delete(*self.tv.get_children())
         for i, f in enumerate(col.faixas):
-            self.tv.insert("", "end", iid=str(i), values=(f.numero, f.nome, fmt_dur(f.duracao), "Na fila"))
+            orig = getattr(f, "original", None)
+            st = f"Na fila  ·  IA, era: {orig}" if orig and orig != f.nome else "Na fila"
+            self.tv.insert("", "end", iid=str(i), values=(f.numero, f.nome, fmt_dur(f.duracao), st))
         self.barra.configure(maximum=max(1, len(col.faixas)), value=0)
         self.resumo.configure(text=f"{len(col.faixas)} músicas em \"{col.nome}\"")
         self.log(f"{len(col.faixas)} músicas encontradas." + (f" {col.aviso}" if col.aviso else ""))
@@ -325,12 +421,15 @@ class App:
     def baixar(self):
         if self.trabalho and not self.trabalho.cancelado.is_set() and self.bt_cancelar.instate(["!disabled"]):
             return
+        if self.col and self._texto() != self._texto_lido:
+            self.col = None
         if not self.col:
             self.ler(depois=self.baixar)
             return
         self.col.nome = self.nome_var.get().strip() or self.col.nome
         self.cfg.update(pasta=self.pasta.get(), formato=self.formato.get().lower(),
-                        simultaneas=int(self.simul.get()))
+                        simultaneas=int(self.simul.get()), chave_ia=self.chave_ia.get().strip(),
+                        usar_ia=bool(self.usar_ia.get()))
         salvar_config(self.cfg)
         op = Opcoes(pasta_base=Path(self.pasta.get()), formato=self.formato.get().lower(),
                     simultaneas=int(self.simul.get()))
@@ -430,6 +529,12 @@ def checar(saida: str):
         r["busca"] = [(e.get("title"), e.get("duration")) for e in ents]
     except Exception as e:  # noqa: BLE001
         r["erro"] = f"{type(e).__name__}: {e}"
+    try:
+        from spotibaixa.ia import ler_json, provedor
+        r["ia_json"] = ler_json('```json\n{"musicas":[{"i":0,"artista":"Tim Maia","titulo":"Azul da Cor do Mar"}]}\n```')
+        r["ia_provedor"] = provedor("AIzaTESTE")
+    except Exception as e:  # noqa: BLE001
+        r["ia_erro"] = f"{type(e).__name__}: {e}"
     # download de verdade (pode falhar no servidor do GitHub se o YouTube bloquear)
     try:
         import tempfile
@@ -460,6 +565,7 @@ def main():
     ap.add_argument("--simultaneas", type=int)
     ap.add_argument("--iniciar", action="store_true", help="começa a baixar sozinho")
     ap.add_argument("--fechar", action="store_true", help="fecha quando terminar")
+    ap.add_argument("--sem-ia", action="store_true", help="não usa a IA nas listas digitadas")
     ap.add_argument("--checar", metavar="ARQUIVO", help="autoteste: grava o resultado em ARQUIVO e sai")
     args = ap.parse_args()
     if args.checar:
