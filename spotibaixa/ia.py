@@ -14,13 +14,16 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
 
-TIMEOUT = 90
-LOTE = 40
+TIMEOUT = 60
+LOTE = 8            # linhas por pedido; lotes pequenos respondem mais rápido
+PARALELOS = 4       # pedidos ao mesmo tempo (o plano grátis do Gemini aceita ~10-15 por minuto)
 
 MODELOS = {
     "gemini": ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"],
@@ -99,17 +102,31 @@ def _modelo_inexistente(r: requests.Response) -> bool:
                                                       or "not supported" in t or "invalid model" in t)
 
 
-def _chamar(prov: str, chave: str, modelo: str, texto: str) -> requests.Response:
+_SESSAO = requests.Session()        # reaproveita a conexão TLS entre pedidos
+
+
+def _pede_rapido(r: requests.Response) -> bool:
+    """O modelo recusou o ajuste de raciocínio? (aí repete sem ele)"""
+    t = r.text.lower()
+    return r.status_code == 400 and any(k in t for k in ("thinking", "reasoning", "unknown name"))
+
+
+def _chamar(prov: str, chave: str, modelo: str, texto: str, rapido: bool = True) -> requests.Response:
     if prov == "gemini":
-        return requests.post(
+        cfg = {"responseMimeType": "application/json", "temperature": 0}
+        if rapido:
+            # identificar música não precisa de raciocínio longo: é isso que deixa a resposta lenta
+            cfg["thinkingConfig"] = ({"thinkingBudget": 0} if "2.5" in modelo
+                                     else {"thinkingLevel": "minimal" if "lite" in modelo else "low"})
+        return _SESSAO.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent",
             headers={"x-goog-api-key": chave, "Content-Type": "application/json"},
             json={"systemInstruction": {"parts": [{"text": INSTRUCAO}]},
                   "contents": [{"role": "user", "parts": [{"text": texto}]}],
-                  "generationConfig": {"responseMimeType": "application/json"}},
+                  "generationConfig": cfg},
             timeout=TIMEOUT)
     if prov == "claude":
-        return requests.post(
+        return _SESSAO.post(
             "https://api.anthropic.com/v1/messages",
             headers={"x-api-key": chave, "anthropic-version": "2023-06-01",
                      "content-type": "application/json"},
@@ -118,12 +135,14 @@ def _chamar(prov: str, chave: str, modelo: str, texto: str) -> requests.Response
             timeout=TIMEOUT)
     url = ("https://openrouter.ai/api/v1/chat/completions" if prov == "openrouter"
            else "https://api.openai.com/v1/chat/completions")
-    return requests.post(
+    corpo = {"model": modelo, "response_format": {"type": "json_object"},
+             "messages": [{"role": "system", "content": INSTRUCAO},
+                          {"role": "user", "content": texto}]}
+    if rapido and prov == "openai" and modelo.startswith(("gpt-5", "o")):
+        corpo["reasoning_effort"] = "low"
+    return _SESSAO.post(
         url, headers={"Authorization": f"Bearer {chave}", "Content-Type": "application/json"},
-        json={"model": modelo, "response_format": {"type": "json_object"},
-              "messages": [{"role": "system", "content": INSTRUCAO},
-                           {"role": "user", "content": texto}]},
-        timeout=TIMEOUT)
+        json=corpo, timeout=TIMEOUT)
 
 
 def _texto_resposta(prov: str, corpo: dict) -> str:
@@ -159,6 +178,7 @@ class BuscaIA:
                          "Claude (sk-ant-...), OpenAI (sk-...) ou OpenRouter (sk-or-...).")
         self.modelos = ([modelo] if modelo else []) + MODELOS[self.prov]
         self.log = log
+        self.rapido = True
         self.arq_cache = pasta_dados / "ia_cache.json"
         self._trava = threading.Lock()
         try:
@@ -178,16 +198,22 @@ class BuscaIA:
         texto = "Entradas:\n" + json.dumps([{"i": i, "entrada": e} for i, e in enumerate(entradas)],
                                            ensure_ascii=False)
         ultimo = None
-        for modelo in self.modelos:
+        for modelo in list(self.modelos):
+            t0 = time.time()
             try:
-                r = _chamar(self.prov, self.chave, modelo, texto)
+                r = _chamar(self.prov, self.chave, modelo, texto, rapido=self.rapido)
+                if self.rapido and _pede_rapido(r):
+                    self.rapido = False               # esse modelo não aceita: segue sem o ajuste
+                    r = _chamar(self.prov, self.chave, modelo, texto, rapido=False)
             except requests.RequestException as e:
                 raise ErroIA(f"Sem conexão com o {NOMES[self.prov]}: {e}") from e
             if r.ok:
-                if self.modelos[0] != modelo:          # da próxima vez já começa pelo que funcionou
-                    self.modelos.remove(modelo)
-                    self.modelos.insert(0, modelo)
-                self.log(f"IA: {NOMES[self.prov]} ({modelo}) respondeu {len(entradas)} linha(s).")
+                with self._trava:                       # da próxima vez já começa pelo que funcionou
+                    if modelo in self.modelos and self.modelos[0] != modelo:
+                        self.modelos.remove(modelo)
+                        self.modelos.insert(0, modelo)
+                self.log(f"IA: {NOMES[self.prov]} ({modelo}) respondeu {len(entradas)} linha(s) "
+                         f"em {time.time() - t0:.1f}s.")
                 return ler_json(_texto_resposta(self.prov, r.json()))
             if _modelo_inexistente(r):
                 ultimo = _erro_http(r, self.prov)
@@ -208,9 +234,17 @@ class BuscaIA:
                 faltam.append(i)
         if faltam:
             self.log(f"IA: identificando {len(faltam)} linha(s) com o {NOMES[self.prov]}...")
-        for ini in range(0, len(faltam), LOTE):
-            idx = faltam[ini:ini + LOTE]
-            itens = self._perguntar([entradas[i] for i in idx])
+        lotes = [faltam[i:i + LOTE] for i in range(0, len(faltam), LOTE)]
+
+        def fazer(idx):
+            return idx, self._perguntar([entradas[i] for i in idx])
+
+        if len(lotes) <= 1:
+            respostas = [fazer(lotes[0])] if lotes else []
+        else:
+            with ThreadPoolExecutor(min(PARALELOS, len(lotes))) as ex:
+                respostas = list(ex.map(fazer, lotes))
+        for idx, itens in respostas:
             for it in itens:
                 try:
                     j = int(it.get("i"))

@@ -9,14 +9,14 @@ import threading
 import time
 import unicodedata
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 import requests
 
 from . import motor_ytdlp
-from .spotify import Colecao, Faixa, capa_da_faixa, UA
+from .spotify import Colecao, Faixa, capa_da_faixa, sessao, UA
 
 # ----------------------------------------------------------------- caminhos
 if getattr(sys, "frozen", False):
@@ -42,6 +42,13 @@ def _ffmpeg() -> str | None:
     if _exe("ffmpeg").exists():
         return str(BIN)
     return None  # sem o embutido: o yt-dlp procura no PATH
+
+
+# 1ª tentativa: cliente "visionos" não exige o desafio JS do player (no QuickJS custa
+# muitos segundos de CPU por vídeo) e pula manifestos HLS/DASH que não usamos.
+_ARGS_RAPIDO = {"youtube": {"player_client": ["visionos"], "skip": ["hls", "dash", "translated_subs"]}}
+# busca direto na API, sem baixar a home do YouTube (~0,5-1 MB) a cada pesquisa
+_ARGS_BUSCA = {"youtubetab": {"skip": ["webpage"]}}
 
 
 # ----------------------------------------------------------------- texto
@@ -137,7 +144,7 @@ def _baixar_capa(url: str | None) -> bytes | None:
     if not url:
         return None
     try:
-        r = requests.get(url, headers={"User-Agent": UA}, timeout=20)
+        r = sessao().get(url, timeout=(5, 15))
         if r.ok and len(r.content) > 1000:
             return r.content
     except Exception:  # noqa: BLE001
@@ -208,6 +215,10 @@ class Trabalho:
         self.falhas: list[str] = []
         self._trava = threading.Lock()
         self._ultimo_429 = 0.0
+        self._local = threading.local()      # YoutubeDL reaproveitado por thread
+        self._ydls: list = []
+        self._capas: dict[str, Future] = {}  # url -> bytes (baixa cada capa 1 vez)
+        self._pool_capa = ThreadPoolExecutor(max_workers=4)
 
     # nomes
     def caminho_final(self, f: Faixa) -> Path:
@@ -232,8 +243,16 @@ class Trabalho:
             self.pasta.mkdir(parents=True, exist_ok=True)
             self.ao_log(f"Pasta: {self.pasta}")
             n = max(1, min(int(self.op.simultaneas), 16))
-            with ThreadPoolExecutor(max_workers=n) as pool:
-                list(pool.map(lambda i: self._uma(yt_dlp, i), range(len(self.col.faixas))))
+            try:
+                with ThreadPoolExecutor(max_workers=n) as pool:
+                    list(pool.map(lambda i: self._uma(yt_dlp, i), range(len(self.col.faixas))))
+            finally:
+                self._pool_capa.shutdown(wait=False, cancel_futures=True)
+                for y in self._ydls:
+                    try:
+                        y.close()
+                    except Exception:  # noqa: BLE001
+                        pass
             self._finalizar_pasta()
         except Exception as e:  # noqa: BLE001
             self.ao_log(f"Erro geral: {_erro_amigavel(e)}")
@@ -255,6 +274,8 @@ class Trabalho:
             self.arquivos[idx] = destino
             self.ao_status(idx, "✔ Já tinha")
             return
+        capa = self._pool_capa.submit(self._capa_da, f)  # em paralelo com busca+download
+        t0 = time.time()
         try:
             self.ao_status(idx, "Procurando...")
             candidatos = self._buscar(yt_dlp, f)
@@ -265,17 +286,18 @@ class Trabalho:
                 if self.cancelado.is_set():
                     raise Cancelado()
                 try:
-                    self._baixar(yt_dlp, idx, f, ent, destino)
+                    self._baixar(yt_dlp, idx, f, ent, destino, capa)
                     self.resultado[idx] = "ok"
                     self.arquivos[idx] = destino
-                    self.ao_status(idx, "✔ Pronto")
+                    self.ao_status(idx, f"✔ Pronto  ·  {time.time() - t0:.0f}s")
                     return
                 except Cancelado:
                     raise
                 except Exception as e:  # noqa: BLE001
                     ultimo_erro = e
-                    if "429" in str(e) or "not a bot" in str(e):
-                        time.sleep(8 + 6 * tentativa)
+                    if ("429" in str(e) or "not a bot" in str(e)) and \
+                            self.cancelado.wait(8 + 6 * tentativa):
+                        raise Cancelado()
                     if tentativa + 1 < min(3, len(candidatos)):
                         self.ao_status(idx, f"Tentando outra versão ({tentativa + 2}/3)...")
             raise ultimo_erro or RuntimeError("falhou")
@@ -288,75 +310,139 @@ class Trabalho:
                 self.falhas.append(f"{f.nome}  →  {msg}")
             self.ao_status(idx, f"✖ {msg}")
 
+    # ---- YoutubeDL reaproveitado: 1 por thread e por tipo (mantém conexões
+    #      keep-alive, player JS em memória e detecção de runtime/ffmpeg)
+    def _ydl(self, yt_dlp, tipo: str):
+        y = getattr(self._local, tipo, None)
+        if y is None:
+            y = yt_dlp.YoutubeDL(self._opts(tipo))
+            setattr(self._local, tipo, y)
+            with self._trava:
+                self._ydls.append(y)
+        return y
+
+    def _tmp(self) -> Path:
+        t = getattr(self._local, "tmp", None)
+        if t is None:
+            t = self._local.tmp = self.pasta / ".baixando" / uuid.uuid4().hex[:8]
+        return t
+
+    def _opts(self, tipo: str) -> dict:
+        base = {"quiet": True, "no_warnings": True, "noprogress": True, "logger": _LogMudo(),
+                "cachedir": str(motor_ytdlp.PASTA_DADOS / "cache")}
+        if tipo.startswith("busca"):
+            o = {**base, "skip_download": True, "extract_flat": "in_playlist"}
+            if tipo == "busca":
+                o["extractor_args"] = _ARGS_BUSCA
+            return o
+        mp3 = self.op.formato == "mp3"
+        pp = {"key": "FFmpegExtractAudio", "preferredcodec": self.op.formato}
+        if mp3:
+            pp["preferredquality"] = self.op.qualidade_mp3
+        o = {**base,
+             # modo rápido: só áudio puro; se o cliente não tiver, cai no modo padrão
+             "format": "bestaudio" if mp3 else "bestaudio[ext=m4a]/bestaudio",
+             "outtmpl": str(self._tmp() / "%(id)s.%(ext)s"),
+             "noplaylist": True,
+             "retries": 5, "fragment_retries": 5, "extractor_retries": 3,
+             "progress_hooks": [self._gancho],
+             "postprocessors": [pp],
+             "js_runtimes": _js_runtimes(),
+             "windowsfilenames": True}
+        if mp3:  # LAME -q 5: ~30-40% mais rápido que o padrão (-q 3), mesma taxa 192k
+            o["postprocessor_args"] = {"extractaudio": ["-compression_level", "5"]}
+        if tipo == "rapido":
+            o["extractor_args"] = _ARGS_RAPIDO
+        else:
+            o["format"] += "/best"
+        ff = _ffmpeg()
+        if ff:
+            o["ffmpeg_location"] = ff
+        return o
+
+    def _gancho(self, d):
+        if self.cancelado.is_set():
+            raise Cancelado()
+        idx = getattr(self._local, "idx", None)
+        if idx is None:
+            return
+        if d.get("status") == "downloading":
+            tot = d.get("total_bytes") or d.get("total_bytes_estimate")
+            if tot:
+                self.ao_status(idx, f"Baixando {int(d.get('downloaded_bytes', 0) * 100 / tot)}%")
+        elif d.get("status") == "finished":
+            self.ao_status(idx, "Convertendo..." if self.op.formato == "mp3" else "Finalizando...")
+
+    # ---- capa: começa junto com a busca; mesma URL (álbum) baixa uma vez só
+    def _capa_da(self, f: Faixa) -> bytes | None:
+        url = f.capa or capa_da_faixa(f.spotify_id) or self.col.capa
+        if not url:
+            return None
+        with self._trava:
+            fut = self._capas.get(url)
+            dono = fut is None
+            if dono:
+                fut = self._capas[url] = Future()
+        if dono:
+            try:
+                fut.set_result(_baixar_capa(url))
+            except BaseException:  # noqa: BLE001  nunca deixa as outras faixas esperando
+                fut.set_result(None)
+        return fut.result(timeout=60)
+
     def _buscar(self, yt_dlp, f: Faixa) -> list[dict]:
         consulta = f"{f.artistas[0]} - {f.titulo}" if f.artistas else f.titulo
-        opts = {"quiet": True, "no_warnings": True, "skip_download": True,
-                "extract_flat": "in_playlist", "logger": _LogMudo(),
-                "cachedir": str(motor_ytdlp.PASTA_DADOS / "cache")}
+        info = None
         for tentativa in range(3):
+            # 1ª: API direta; se falhar/vazio, repete do jeito completo (com a home)
+            tipo = "busca" if tentativa == 0 else "busca_completa"
             try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(f"ytsearch8:{consulta}", download=False)
-                break
+                info = self._ydl(yt_dlp, tipo).extract_info(f"ytsearch8:{consulta}", download=False)
+                if (info or {}).get("entries"):
+                    break
             except Exception:  # noqa: BLE001
                 if tentativa == 2:
                     raise
-                time.sleep(2 + 3 * tentativa)
+                if self.cancelado.wait(1 + 2 * tentativa):
+                    raise Cancelado()
         ents = [e for e in (info or {}).get("entries") or [] if e and e.get("id")]
         ents.sort(key=lambda e: pontuar(f, e), reverse=True)
         return ents
 
-    def _baixar(self, yt_dlp, idx: int, f: Faixa, ent: dict, destino: Path):
-        tmp = self.pasta / ".baixando" / uuid.uuid4().hex[:8]
-        tmp.mkdir(parents=True, exist_ok=True)
+    def _baixar(self, yt_dlp, idx: int, f: Faixa, ent: dict, destino: Path, capa_fut=None):
+        tmp = self._tmp()
+        self._local.idx = idx
+        url = ent.get("url") or f"https://www.youtube.com/watch?v={ent['id']}"
+        if not url.startswith("http"):
+            url = f"https://www.youtube.com/watch?v={ent['id']}"
         try:
-            def gancho(d):
-                if self.cancelado.is_set():
-                    raise Cancelado()
-                if d.get("status") == "downloading":
-                    tot = d.get("total_bytes") or d.get("total_bytes_estimate")
-                    if tot:
-                        self.ao_status(idx, f"Baixando {int(d.get('downloaded_bytes', 0) * 100 / tot)}%")
-                elif d.get("status") == "finished":
-                    self.ao_status(idx, "Convertendo..." if self.op.formato == "mp3" else "Finalizando...")
-
-            pp = [{"key": "FFmpegExtractAudio", "preferredcodec": self.op.formato}]
-            if self.op.formato == "mp3":
-                pp[0]["preferredquality"] = self.op.qualidade_mp3
-            opts = {
-                "format": "bestaudio[ext=m4a]/bestaudio/best" if self.op.formato == "m4a"
-                else "bestaudio/best",
-                "outtmpl": str(tmp / "%(id)s.%(ext)s"),
-                "quiet": True, "no_warnings": True, "noprogress": True,
-                "logger": _LogMudo(),
-                "noplaylist": True,
-                "retries": 5, "fragment_retries": 5, "extractor_retries": 3,
-                "progress_hooks": [gancho],
-                "postprocessors": pp,
-                "js_runtimes": _js_runtimes(),
-                "cachedir": str(motor_ytdlp.PASTA_DADOS / "cache"),
-                "windowsfilenames": True,
-            }
-            ff = _ffmpeg()
-            if ff:
-                opts["ffmpeg_location"] = ff
-            self.ao_status(idx, "Baixando...")
-            url = ent.get("url") or f"https://www.youtube.com/watch?v={ent['id']}"
-            if not url.startswith("http"):
-                url = f"https://www.youtube.com/watch?v={ent['id']}"
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([url])
+            for tipo in ("rapido", "padrao"):
+                shutil.rmtree(tmp, ignore_errors=True)
+                tmp.mkdir(parents=True, exist_ok=True)
+                self.ao_status(idx, "Baixando...")
+                try:
+                    self._ydl(yt_dlp, tipo).download([url])
+                    break
+                except Exception as e:  # noqa: BLE001
+                    m = str(e)
+                    if tipo == "padrao" or self.cancelado.is_set() or "429" in m or "not a bot" in m:
+                        raise
+                    # cliente rápido não serviu (kids/formato faltando): tenta o padrão (com JS)
             saidas = [p for p in tmp.iterdir() if p.suffix.lower() == "." + self.op.formato]
             if not saidas:
                 raise RuntimeError("Conversão não gerou o arquivo")
             arq = saidas[0]
             self.ao_status(idx, "Colocando capa e nomes...")
-            capa = _baixar_capa(f.capa or capa_da_faixa(f.spotify_id) or self.col.capa)
+            try:
+                capa = capa_fut.result(timeout=30) if capa_fut else None
+            except Exception:  # noqa: BLE001
+                capa = None
             album = f.album or self.col.nome
             marcar(arq, f, album, capa, len(self.col.faixas))
             destino.parent.mkdir(parents=True, exist_ok=True)
             os.replace(arq, destino)
         finally:
+            self._local.idx = None
             shutil.rmtree(tmp, ignore_errors=True)
 
     def _finalizar_pasta(self):

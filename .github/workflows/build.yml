@@ -89,7 +89,8 @@ jobs:
 
       - name: Versão e ícone
         run: |
-          "VERSAO = `"1.0.${{ github.run_number }}`"" | Out-File -Encoding utf8 versao.py
+          $yv = python -c "import yt_dlp.version as v; print(v.__version__)"
+          "VERSAO = `"1.0.${{ github.run_number }}`"`nYTDLP_EMBUTIDO = `"$yv`"" | Out-File -Encoding utf8 versao.py
           python build/gerar_icone.py
 
       - name: Empacotar (PyInstaller)

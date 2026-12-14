@@ -18,6 +18,8 @@ Música\SpotiBaixa\Nome da Playlist\
 - **Atualização:** o yt-dlp oficial (~3 MB) é baixado 1x por dia pra `%LOCALAPPDATA%\SpotiBaixa` e importado por cima do embutido.
 - **JS do YouTube:** usa Deno/Node se tiver instalado; senão o QuickJS embutido (~2 MB).
 - Rodou de novo na mesma playlist? Pula o que já existe.
+- **Velocidade:** baixa primeiro pelo cliente `visionos` do YouTube (sem o desafio JS, que no QuickJS custava vários segundos de CPU por música) e só cai no modo padrão se precisar; um `YoutubeDL` reaproveitado por thread; capa baixada em paralelo (1x por álbum); LAME `-q 5` e FFmpeg compilado com `-O3`.
+- **Atalhos:** Ctrl+Enter baixa; colar um link do Spotify já lê a lista sozinho.
 - **Busca com IA (opcional):** cola uma chave do Gemini (grátis em https://aistudio.google.com/apikey) no campo *Chave Gemini*. Aí dá pra digitar um trecho da letra, uma descrição ("aquela do Tim Maia que fala do mar") ou o nome com erro: a IA devolve "Artista - Título" antes de buscar no YouTube. Só vale pras listas digitadas (link do Spotify já vem certo). As respostas ficam em cache em `%LOCALAPPDATA%\SpotiBaixa\ia_cache.json`. Também aceita chave do Claude (`sk-ant-`), OpenAI (`sk-`) e OpenRouter (`sk-or-`).
 
 ## Linha de comando

@@ -66,12 +66,17 @@ class App:
         self.pronto_ytdlp = threading.Event()
         self.cfg = ler_config()
         self._texto_lido = None
+        self._ia_lida = False
+        self._lendo = False
         DADOS.mkdir(parents=True, exist_ok=True)
         self.logf = open(LOG, "w", encoding="utf-8")
 
         raiz.title(f"SpotiBaixa {VERSAO}")
-        raiz.geometry("920x730")
-        raiz.minsize(760, 520)
+        self.esc = max(1.0, float(raiz.tk.call("tk", "scaling")) / 1.333)   # 1.0 = 100%, 1.5 = 150%
+        px = self.px
+        raiz.geometry(f"{min(px(920), raiz.winfo_screenwidth() - 40)}x"
+                      f"{min(px(730), raiz.winfo_screenheight() - 80)}")
+        raiz.minsize(px(760), px(520))
         raiz.configure(bg=FUNDO)
         ico = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "icone.ico"
         if ico.exists():
@@ -97,6 +102,9 @@ class App:
             raiz.after(300, self.baixar)
 
     # ------------------------------------------------------------ visual
+    def px(self, n: int) -> int:
+        return int(n * self.esc)
+
     def _estilo(self):
         s = ttk.Style(self.r)
         s.theme_use("clam")
@@ -114,7 +122,8 @@ class App:
         s.map("Destaque.TButton", background=[("active", "#2dd4bf"), ("disabled", "#1f3a37")])
         s.configure("TEntry", padding=5, insertcolor=TEXTO)
         s.configure("TCheckbutton", background=FUNDO, foreground=TEXTO, indicatorbackground=CARTAO,
-                    indicatorforeground=DESTAQUE)
+                    indicatorforeground=DESTAQUE,
+                    indicatorsize=self.px(10))
         s.map("TCheckbutton", background=[("active", FUNDO)],
               indicatorbackground=[("selected", CARTAO), ("active", "#232733")])
         s.configure("Ok.TLabel", foreground="#5eead4")
@@ -123,7 +132,7 @@ class App:
         s.map("TCombobox", fieldbackground=[("readonly", CARTAO)], foreground=[("readonly", TEXTO)])
         s.configure("TSpinbox", padding=4, arrowcolor=TEXTO)
         s.configure("Treeview", background=CARTAO, fieldbackground=CARTAO, foreground=TEXTO,
-                    rowheight=26, borderwidth=0)
+                    rowheight=self.px(26), borderwidth=0)
         s.configure("Treeview.Heading", background="#1f232c", foreground=APAGADO,
                     font=("Segoe UI Semibold", 9), relief="flat")
         s.map("Treeview", background=[("selected", "#243b39")])
@@ -140,9 +149,11 @@ class App:
         self.motor_lbl = ttk.Label(topo, text="preparando yt-dlp...", style="Apagado.TLabel")
         self.motor_lbl.pack(side="right")
 
-        ttk.Label(self.r, text="Cole o link do Spotify (playlist, álbum ou música) — ou uma lista, uma por "
+        dica = ttk.Label(self.r, text="Cole o link do Spotify (playlist, álbum ou música) — ou uma lista, uma por "
                   "linha: \"Artista - Música\", ou, com a IA ligada, um trecho da letra ou uma descrição:",
-                  style="Apagado.TLabel", wraplength=880).pack(anchor="w", **pad)
+                  style="Apagado.TLabel", wraplength=880)
+        dica.pack(anchor="w", fill="x", **pad)
+        dica.bind("<Configure>", lambda e: dica.configure(wraplength=max(200, e.width - 4)))
         caixa = tk.Frame(self.r, bg="#2a2f3a")
         caixa.pack(fill="x", pady=(4, 8), **pad)
         self.entrada = tk.Text(caixa, height=4, bg=CARTAO, fg=TEXTO, insertbackground=TEXTO,
@@ -155,10 +166,10 @@ class App:
         ttk.Button(linha, text="Colar", command=self.colar).pack(side="left")
         ttk.Button(linha, text="Abrir lista .txt", command=self.abrir_txt).pack(side="left", padx=6)
         ttk.Button(linha, text="Ver músicas", command=self.ler).pack(side="left")
-        ttk.Label(linha, text="Simultâneas").pack(side="right")
         self.simul = tk.IntVar(value=int(self.args.simultaneas or self.cfg.get("simultaneas", 5)))
         ttk.Spinbox(linha, from_=1, to=16, width=4, textvariable=self.simul,
-                    state="readonly").pack(side="right", padx=(6, 14))
+                    state="readonly").pack(side="right", padx=(6, 0))
+        ttk.Label(linha, text="Simultâneas").pack(side="right", padx=(14, 0))
         self.formato = tk.StringVar(value=(self.args.formato or self.cfg.get("formato", "mp3")).upper())
         ttk.Combobox(linha, values=["MP3", "M4A"], width=6, textvariable=self.formato,
                      state="readonly").pack(side="right", padx=6)
@@ -193,6 +204,10 @@ class App:
         self.chave_ia.trace_add("write", lambda *_: self._mostrar_provedor())
         self.chave_entry.bind("<FocusOut>", lambda e: self._salvar_ia())
         self._mostrar_provedor()
+        self.entrada.bind("<Control-Return>", lambda e: (self.baixar(), "break")[1])
+        self.r.bind("<Control-Return>", lambda e: self.baixar())
+        self.r.bind("<Escape>", lambda e: self.cancelar())
+        self.entrada.bind("<<Paste>>", lambda e: self.r.after(50, self._colou))
 
         bt = ttk.Frame(self.r)
         bt.pack(side="bottom", fill="x", pady=(8, 14), **pad)
@@ -215,14 +230,14 @@ class App:
         quadro.pack(fill="both", expand=True, pady=10, **pad)
         cols = ("n", "musica", "dur", "status")
         self.tv = ttk.Treeview(quadro, columns=cols, show="headings", selectmode="browse")
-        for c, t, w, a in (("n", "#", 44, "e"), ("musica", "Música", 430, "w"),
-                           ("dur", "Duração", 70, "center"), ("status", "Status", 260, "w")):
+        for c, t, w, a in (("n", "#", 44, "e"), ("musica", "Música", 380, "w"),
+                           ("dur", "Duração", 70, "center"), ("status", "Status", 230, "w")):
             self.tv.heading(c, text=t, anchor=a)
-            self.tv.column(c, width=w, anchor=a, stretch=(c in ("musica", "status")))
+            self.tv.column(c, width=self.px(w), anchor=a, stretch=(c in ("musica", "status")))
         sb = ttk.Scrollbar(quadro, orient="vertical", command=self.tv.yview)
         self.tv.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")                  # antes da lista: nunca some ao estreitar
         self.tv.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
         self.tv.tag_configure("ok", foreground="#5eead4")
         self.tv.tag_configure("erro", foreground="#f87171")
 
@@ -238,9 +253,10 @@ class App:
             self.ia_lbl.configure(text="chave não reconhecida", style="Erro.TLabel")
 
     def _salvar_ia(self):
-        self.cfg.update(chave_ia=self.chave_ia.get().strip(), usar_ia=bool(self.usar_ia.get()))
+        self.cfg["chave_ia"] = self.chave_ia.get().strip()
+        if not self.args.sem_ia:            # --sem-ia vale só pra esta execução, não grava
+            self.cfg["usar_ia"] = bool(self.usar_ia.get())
         salvar_config(self.cfg)
-        self.col = None                     # relê a lista com/sem IA
 
     def _ia_ativa(self) -> bool:
         return bool(self.usar_ia.get() and self.chave_ia.get().strip())
@@ -265,7 +281,8 @@ class App:
 
     def _ev_teste_ia(self, ok, msg):
         self.bt_testar.configure(state="normal")
-        self.ia_lbl.configure(text=msg[:40], style="Ok.TLabel" if ok else "Erro.TLabel")
+        self.ia_lbl.configure(text="✔ funcionando" if ok else "✖ não funcionou",
+                              style="Ok.TLabel" if ok else "Erro.TLabel")
         self.log(("IA ok: " if ok else "IA com erro: ") + msg)
         if not ok:
             messagebox.showerror("SpotiBaixa", msg)
@@ -285,13 +302,32 @@ class App:
 
     # ------------------------------------------------------------ fila entre threads
     def _bombear(self):
+        fim = time.monotonic() + 0.03            # no máximo ~30 ms por volta: a janela nunca congela
+        faixas = {}                               # status de linha: só o último de cada uma importa
         try:
-            while True:
+            while time.monotonic() < fim:
                 tipo, *dados = self.fila.get_nowait()
-                getattr(self, "_ev_" + tipo)(*dados)
+                if tipo == "faixa":
+                    faixas[dados[0]] = dados[1]
+                    continue
+                self._despachar("faixas", faixas)
+                faixas = {}
+                self._despachar(tipo, *dados)
         except queue.Empty:
             pass
-        self.r.after(80, self._bombear)
+        finally:
+            self._despachar("faixas", faixas)
+            self.r.after(50, self._bombear)
+
+    def _ev_faixas(self, pend):
+        for i, st in pend.items():
+            self._ev_faixa(i, st)
+
+    def _despachar(self, tipo, *dados):
+        try:
+            getattr(self, "_ev_" + tipo)(*dados)
+        except Exception as e:  # noqa: BLE001  (um erro aqui não pode matar o loop da janela)
+            self.logf.write(f"ERRO na interface ({tipo}): {e!r}\n")
 
     def log(self, msg: str):
         self.logf.write(time.strftime("%H:%M:%S ") + msg + "\n")
@@ -299,14 +335,13 @@ class App:
         self.fila.put(("status", msg))
 
     def _ev_status(self, msg):
-        self.status.configure(text=msg[:110])
+        self.status.configure(text=msg if len(msg) <= 70 else msg[:69] + "…")
 
     def _ev_motor(self, txt):
         self.motor_lbl.configure(text=txt)
 
     # ------------------------------------------------------------ yt-dlp
     def _preparar(self):
-        motor_ytdlp.atualizar(self.log)
         try:
             m = motor_ytdlp.carregar(self.log)
             self.fila.put(("motor", f"yt-dlp {m.version.__version__}"))
@@ -315,6 +350,15 @@ class App:
             self.fila.put(("motor", "yt-dlp com problema"))
             self.log(f"Erro carregando yt-dlp: {e}")
         self.pronto_ytdlp.set()
+
+        def so_arquivo(msg):          # não sobrescreve o status da janela
+            try:
+                self.logf.write(time.strftime("%H:%M:%S ") + msg + "\n")
+                self.logf.flush()
+            except Exception:  # noqa: BLE001
+                pass
+        motor_ytdlp.atualizar(so_arquivo)       # versão nova vale na próxima abertura
+        motor_ytdlp.limpar_antigas()
 
     # ------------------------------------------------------------ ações
     def colar(self):
@@ -326,6 +370,14 @@ class App:
         self.entrada.insert("1.0", t.strip())
         self.col = None
         self.nome_var.set("")
+        self._colou()
+
+    def _colou(self):
+        """Colou um link do Spotify? Já lê sozinho (é rápido e não gasta IA)."""
+        t = self._texto()
+        if eh_link_spotify(t) and t != self._texto_lido and not self._lendo:
+            self.col = None
+            self.ler()
 
     def abrir_txt(self):
         p = filedialog.askopenfilename(filetypes=[("Lista de músicas", "*.txt"), ("Todos", "*.*")])
@@ -356,37 +408,62 @@ class App:
         if not texto:
             messagebox.showinfo("SpotiBaixa", "Cola o link do Spotify ou uma lista de músicas primeiro.")
             return
+        if self.bt_cancelar.instate(["!disabled"]):      # baixando: não troca a lista no meio
+            return
+        ia, nome = self._ia_ativa(), self.nome_var.get().strip() or "Minha lista"
         self.bt_baixar.configure(state="disabled")
+        self._lendo = True
         self.log("Lendo a lista...")
+        if ia and not eh_link_spotify(texto):
+            self._pensando(texto)
 
         def tarefa():
             try:
                 if eh_link_spotify(texto):
                     links = [p for p in texto.split() if eh_link_spotify(p)]
-                    col = ler_link(links[0], self.log)
-                    for extra in links[1:]:      # vários links: junta tudo numa pasta
-                        c2 = ler_link(extra, self.log)
+                    if len(links) == 1:
+                        cols = [ler_link(links[0], self.log)]
+                    else:                        # vários links: lê ao mesmo tempo, mantém a ordem
+                        from concurrent.futures import ThreadPoolExecutor
+                        with ThreadPoolExecutor(max_workers=min(4, len(links))) as ex:
+                            cols = list(ex.map(lambda u: ler_link(u, self.log), links))
+                    col = cols[0]
+                    for c2 in cols[1:]:          # junta tudo numa pasta
                         for f in c2.faixas:
                             f.numero = len(col.faixas) + 1
                             f.album = f.album or c2.nome
                             col.faixas.append(f)
                 else:
-                    col = ler_texto(texto, self.nome_var.get().strip() or "Minha lista")
+                    col = ler_texto(texto, nome)
                     if not col.faixas:
                         raise ErroSpotify("Não achei nenhuma música no texto.")
-                    if self._ia_ativa():
+                    if ia:
                         try:
                             self._aplicar_ia(col)
                         except ErroIA as e:
                             self.log(f"IA com erro, seguindo sem ela: {e}")
                             self.fila.put(("aviso", f"A IA não funcionou, vou buscar do jeito que "
                                                     f"você digitou.\n\n{e}"))
-                self.fila.put(("lido", col, depois, texto))
+                self.fila.put(("lido", col, depois, texto, ia))
             except Exception as e:  # noqa: BLE001
                 self.fila.put(("erro_leitura", str(e)))
         threading.Thread(target=tarefa, daemon=True).start()
 
+    def _pensando(self, texto):
+        """Mostra as linhas digitadas na hora, com 'IA pensando...' e um contador de segundos."""
+        self.tv.delete(*self.tv.get_children())
+        for i, f in enumerate(ler_texto(texto).faixas):
+            self.tv.insert("", "end", iid=str(i), values=(f.numero, f.nome, "", "IA pensando..."))
+        t0 = time.monotonic()
+
+        def tic():
+            if self._lendo:
+                self.resumo.configure(text=f"IA pensando... {int(time.monotonic() - t0)}s")
+                self.r.after(500, tic)
+        tic()
+
     def _ev_erro_leitura(self, msg):
+        self._lendo = False
         self.bt_baixar.configure(state="normal")
         self.log(f"Erro: {msg}")
         if not self.args.fechar:
@@ -398,9 +475,11 @@ class App:
         if not self.args.fechar:
             messagebox.showwarning("SpotiBaixa", msg)
 
-    def _ev_lido(self, col, depois, texto=None):
+    def _ev_lido(self, col, depois, texto=None, ia=False):
+        self._lendo = False
         self.col = col
         self._texto_lido = texto
+        self._ia_lida = ia
         if not self.nome_var.get().strip() or col.tipo != "lista":
             if not (self.args.nome and self.nome_var.get().strip()):
                 self.nome_var.set(col.nome)
@@ -421,16 +500,16 @@ class App:
     def baixar(self):
         if self.trabalho and not self.trabalho.cancelado.is_set() and self.bt_cancelar.instate(["!disabled"]):
             return
-        if self.col and self._texto() != self._texto_lido:
+        if self.col and (self._texto() != self._texto_lido
+                         or (self.col.tipo == "lista" and self._ia_ativa() != self._ia_lida)):
             self.col = None
         if not self.col:
             self.ler(depois=self.baixar)
             return
         self.col.nome = self.nome_var.get().strip() or self.col.nome
         self.cfg.update(pasta=self.pasta.get(), formato=self.formato.get().lower(),
-                        simultaneas=int(self.simul.get()), chave_ia=self.chave_ia.get().strip(),
-                        usar_ia=bool(self.usar_ia.get()))
-        salvar_config(self.cfg)
+                        simultaneas=int(self.simul.get()))
+        self._salvar_ia()
         op = Opcoes(pasta_base=Path(self.pasta.get()), formato=self.formato.get().lower(),
                     simultaneas=int(self.simul.get()))
         for i in self.tv.get_children():
@@ -467,10 +546,10 @@ class App:
         if final:
             self.feitas += 1
             self.barra.configure(value=self.feitas)
-            nome = self.col.faixas[i].nome
-            self.logf.write(f"{time.strftime('%H:%M:%S')} [{self.feitas}/{len(self.col.faixas)}] {s} | {nome}\n")
+            faixas = self.trabalho.col.faixas
+            self.logf.write(f"{time.strftime('%H:%M:%S')} [{self.feitas}/{len(faixas)}] {s} | {faixas[i].nome}\n")
             self.logf.flush()
-            self.resumo.configure(text=f"{self.feitas} de {len(self.col.faixas)} processadas")
+            self.resumo.configure(text=f"{self.feitas} de {len(faixas)} processadas")
         elif s.startswith("Baixando") or s.startswith("Procurando"):
             pass
 

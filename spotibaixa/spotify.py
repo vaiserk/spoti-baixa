@@ -5,8 +5,10 @@ que traz o nome da playlist/álbum e a lista de faixas em JSON.
 """
 from __future__ import annotations
 
+import functools
 import json
 import re
+import threading
 from dataclasses import dataclass, field
 
 import requests
@@ -62,10 +64,27 @@ def eh_link_spotify(texto: str) -> bool:
     return bool(LINK_RE.search(texto or ""))
 
 
-def _sessao() -> requests.Session:
-    s = requests.Session()
-    s.headers.update({"User-Agent": UA, "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8"})
-    return s
+_SESSAO: requests.Session | None = None
+_TRAVA = threading.Lock()
+
+
+def sessao() -> requests.Session:
+    """Uma sessão só pro app todo: reaproveita conexões (Spotify, oEmbed, capas) e tenta de novo em erro 5xx."""
+    global _SESSAO
+    with _TRAVA:
+        if _SESSAO is None:
+            from requests.adapters import HTTPAdapter
+            from urllib3.util.retry import Retry
+            s = requests.Session()
+            s.headers.update({"User-Agent": UA, "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8"})
+            s.mount("https://", HTTPAdapter(pool_maxsize=16, max_retries=Retry(
+                total=2, backoff_factor=0.6, status_forcelist=(500, 502, 503, 504),
+                allowed_methods=("GET", "HEAD"), raise_on_status=False)))
+            _SESSAO = s
+        return _SESSAO
+
+
+_sessao = sessao
 
 
 def _next_data(html: str) -> dict:
@@ -133,7 +152,7 @@ def ler_link(link: str, log=print) -> Colecao:
         raise ErroSpotify("Isso não parece um link do Spotify.")
     tipo, sid = m.group(1), m.group(2)
     s = _sessao()
-    r = s.get(f"https://open.spotify.com/embed/{tipo}/{sid}", timeout=25)
+    r = s.get(f"https://open.spotify.com/embed/{tipo}/{sid}", timeout=(5, 20))
     if r.status_code == 404:
         raise ErroSpotify("Spotify diz que esse link não existe (ou a playlist é privada).")
     r.raise_for_status()
@@ -171,14 +190,15 @@ def ler_link(link: str, log=print) -> Colecao:
     return col
 
 
+@functools.lru_cache(maxsize=512)
 def capa_da_faixa(spotify_id: str | None) -> str | None:
     """Capa do álbum via oEmbed (leve, sem token)."""
     if not spotify_id:
         return None
     try:
-        r = requests.get("https://open.spotify.com/oembed",
+        r = sessao().get("https://open.spotify.com/oembed",
                          params={"url": f"https://open.spotify.com/track/{spotify_id}"},
-                         headers={"User-Agent": UA}, timeout=15)
+                         timeout=(5, 10))
         if r.ok:
             url = r.json().get("thumbnail_url")
             # oEmbed devolve 300px; o mesmo id em 640px usa outro prefixo
