@@ -1,0 +1,138 @@
+name: Build e publicar
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  teste-spotify:
+    name: Teste leitura Spotify
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Ler links de exemplo
+        run: |
+          for u in \
+            https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M \
+            https://open.spotify.com/playlist/37i9dQZEVXbMXbN3EUUhlg \
+            https://open.spotify.com/playlist/6UeSakyzhiEt4NB3UAd6NQ \
+            https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy \
+            https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT ; do
+            python -m spotibaixa.spotify "$u" || echo "FALHOU: $u"
+          done
+
+  windows:
+    name: App Windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Dependências
+        run: pip install pyinstaller pillow "yt-dlp[default]" mutagen requests
+
+      - name: Baixar FFmpeg e QuickJS
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          New-Item -ItemType Directory -Force bin | Out-Null
+          Invoke-WebRequest https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-tmp
+          Get-ChildItem ffmpeg-tmp -Recurse -Include ffmpeg.exe | Copy-Item -Destination bin
+          Invoke-WebRequest https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-windows-x86_64.exe -OutFile bin\qjs.exe
+          Get-ChildItem bin | Format-Table Name, Length
+          bin\ffmpeg.exe -version | Select-Object -First 1
+
+      - name: Versão e ícone
+        run: |
+          "VERSAO = `"1.0.${{ github.run_number }}`"" | Out-File -Encoding utf8 versao.py
+          python build/gerar_icone.py
+
+      - name: Empacotar (PyInstaller)
+        run: >
+          pyinstaller --noconfirm --windowed --name SpotiBaixa
+          --icon build/icone.ico --add-data "build/icone.ico;."
+          --collect-submodules yt_dlp --collect-all yt_dlp_ejs
+          --collect-submodules mutagen --hidden-import versao
+          --exclude-module curl_cffi --exclude-module numpy
+          app.py
+
+      - name: Colocar binários e autoteste
+        run: |
+          Copy-Item -Recurse bin dist\SpotiBaixa\bin
+          $p = Start-Process dist\SpotiBaixa\SpotiBaixa.exe -ArgumentList "--checar", "$pwd\checagem.json" -PassThru -Wait
+          Get-Content checagem.json
+          $j = Get-Content checagem.json | ConvertFrom-Json
+          if (-not $j.yt_dlp -or -not $j.ejs -or $j.ffmpeg -eq "FALTANDO") { throw "autoteste falhou" }
+          "{0:N1} MB" -f ((Get-ChildItem dist\SpotiBaixa -Recurse | Measure-Object Length -Sum).Sum / 1MB)
+
+      - name: Instalador (Inno Setup) e portátil
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DAppVer=1.0.${{ github.run_number }}" build\instalador.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive dist\SpotiBaixa\* saida\SpotiBaixa-portatil.zip
+          Get-ChildItem saida | Format-Table Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: saida/*
+
+  release:
+    name: Publicar release
+    needs: windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: arquivos
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: SpotiBaixa 1.0.${{ github.run_number }}
+          make_latest: true
+          files: |
+            arquivos/SpotiBaixa-Setup.exe
+            arquivos/SpotiBaixa-portatil.zip
+          body: |
+            **Windows:** baixa **SpotiBaixa-Setup.exe** e abre (instala sem pedir administrador).
+            Se aparecer "O Windows protegeu o computador", clica em *Mais informações* → *Executar assim mesmo*.
+            Sem instalar: **SpotiBaixa-portatil.zip** → extrai e abre `SpotiBaixa.exe`.
+
+  pages:
+    name: Site (GitHub Pages)
+    needs: release
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+      - id: deploy
+        uses: actions/deploy-pages@v4

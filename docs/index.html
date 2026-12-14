@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpotiBaixa — baixe suas playlists em MP3</title>
+<link rel="icon" href="icone.png">
+<style>
+  :root { --fundo:#0f1115; --cartao:#181b22; --borda:#262b36; --texto:#e8eaed; --apagado:#8b93a1; --destaque:#14b8a6; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:"Segoe UI",system-ui,-apple-system,sans-serif; background:var(--fundo); color:var(--texto); line-height:1.55; }
+  main { max-width:860px; margin:0 auto; padding:56px 22px 40px; }
+  header { display:flex; align-items:center; gap:16px; }
+  header img { width:64px; height:64px; }
+  h1 { font-size:2.3rem; margin:0; letter-spacing:-.02em; }
+  .sub { color:var(--apagado); font-size:1.1rem; margin:14px 0 30px; max-width:640px; }
+  .botoes { display:flex; flex-wrap:wrap; gap:12px; align-items:center; }
+  a.btn { display:inline-flex; align-items:center; gap:10px; padding:14px 24px; border-radius:10px; font-weight:600; text-decoration:none; }
+  a.principal { background:var(--destaque); color:#04201c; font-size:1.08rem; }
+  a.principal:hover { background:#2dd4bf; }
+  a.secundario { border:1px solid var(--borda); color:var(--texto); }
+  a.secundario:hover { background:var(--cartao); }
+  .nota { color:var(--apagado); font-size:.9rem; margin-top:12px; }
+  .grade { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px; margin:44px 0; }
+  .card { background:var(--cartao); border:1px solid var(--borda); border-radius:12px; padding:18px 20px; }
+  .card b { display:block; margin-bottom:4px; }
+  .card span { color:var(--apagado); font-size:.95rem; }
+  h2 { font-size:1.3rem; margin:40px 0 12px; }
+  ol { padding-left:22px; } li { margin:6px 0; }
+  pre { background:var(--cartao); border:1px solid var(--borda); border-radius:10px; padding:14px 16px; overflow:auto; font-size:.9rem; color:#cbd5e1; }
+  code { font-family:Consolas,"Cascadia Mono",monospace; }
+  footer { color:var(--apagado); font-size:.85rem; margin-top:48px; border-top:1px solid var(--borda); padding-top:18px; }
+  a { color:var(--destaque); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="icone.png" alt="">
+    <h1>SpotiBaixa</h1>
+  </header>
+  <p class="sub">Cola o link de uma playlist do Spotify e o app acha cada música no YouTube, baixa várias ao mesmo tempo e organiza tudo numa pasta com o nome da playlist — com capa, artista e número da faixa.</p>
+
+  <div class="botoes">
+    <a class="btn principal" href="https://github.com/vaiserk/spoti-baixa/releases/latest/download/SpotiBaixa-Setup.exe">⬇ Baixar para Windows</a>
+    <a class="btn secundario" href="https://github.com/vaiserk/spoti-baixa/releases/latest/download/SpotiBaixa-portatil.zip">Versão portátil (.zip)</a>
+    <a class="btn secundario" href="https://github.com/vaiserk/spoti-baixa">Código no GitHub</a>
+  </div>
+  <p class="nota">Windows 10/11 · instala sem pedir administrador · se aparecer “O Windows protegeu o computador”, clique em <i>Mais informações → Executar assim mesmo</i>.</p>
+
+  <div class="grade">
+    <div class="card"><b>Leve</b><span>Interface simples, sem navegador embutido. O yt-dlp se atualiza sozinho (~3&nbsp;MB) quando o YouTube muda.</span></div>
+    <div class="card"><b>Várias de uma vez</b><span>De 1 a 16 músicas baixando em paralelo (padrão: 5).</span></div>
+    <div class="card"><b>Biblioteca organizada</b><span><code>Música\SpotiBaixa\Nome da Playlist\01 - Artista - Música.mp3</code> + arquivo .m3u8 da playlist.</span></div>
+    <div class="card"><b>Acha a versão certa</b><span>Compara título, artista e duração do Spotify; evita ao vivo, cover, remix e “slowed”.</span></div>
+    <div class="card"><b>Retoma de onde parou</b><span>Rodou de novo? Ele pula o que já baixou e tenta só o que faltou.</span></div>
+    <div class="card"><b>Sem conta</b><span>Não precisa logar no Spotify nem chave de API. Também aceita lista em texto: “Artista - Música”.</span></div>
+  </div>
+
+  <h2>Como usar</h2>
+  <ol>
+    <li>No Spotify: <b>⋯ → Compartilhar → Copiar link da playlist</b> (funciona com álbum e música avulsa também).</li>
+    <li>Abra o SpotiBaixa, clique em <b>Colar</b> e depois em <b>Baixar tudo</b>.</li>
+    <li>Pronto: <b>Abrir pasta</b> mostra as músicas. As que não deram ficam listadas em <code>_nao_baixadas.txt</code>.</li>
+  </ol>
+
+  <h2>Por que não baixa direto pelo site?</h2>
+  <p>Esta página é estática (GitHub Pages): ela não tem servidor, e o navegador bloqueia um site de puxar áudio do YouTube. Por isso o download roda no app, no seu computador.</p>
+
+  <h2>Linha de comando (automação)</h2>
+<pre><code>SpotiBaixa.exe --url "https://open.spotify.com/playlist/..." --iniciar --fechar
+SpotiBaixa.exe --lista "Minha lista.txt" --formato mp3 --simultaneas 8 --iniciar</code></pre>
+  <p class="nota">O andamento fica em <code>%LOCALAPPDATA%\SpotiBaixa\ultimo.log</code>.</p>
+
+  <footer>Feito por Otavio Freitas · usa <a href="https://github.com/yt-dlp/yt-dlp">yt-dlp</a>, FFmpeg e QuickJS · para uso pessoal: baixe só o que você tem direito de ouvir offline.</footer>
+</main>
+</body>
+</html>
