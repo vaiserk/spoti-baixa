@@ -288,7 +288,7 @@ class Trabalho:
             self.ao_status(idx, f"✖ {msg}")
 
     def _buscar(self, yt_dlp, f: Faixa) -> list[dict]:
-        consulta = f"{f.artista} - {f.titulo}" if f.artista else f.titulo
+        consulta = f"{f.artistas[0]} - {f.titulo}" if f.artistas else f.titulo
         opts = {"quiet": True, "no_warnings": True, "skip_download": True,
                 "extract_flat": "in_playlist", "logger": _LogMudo(),
                 "cachedir": str(motor_ytdlp.PASTA_DADOS / "cache")}

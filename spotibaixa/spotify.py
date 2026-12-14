@@ -34,8 +34,15 @@ class Faixa:
         return ", ".join(self.artistas) if self.artistas else ""
 
     @property
+    def artista_curto(self) -> str:
+        """Até 2 artistas (funk com 10 participações não cabe no nome do arquivo)."""
+        if len(self.artistas) <= 2:
+            return self.artista
+        return f"{self.artistas[0]}, {self.artistas[1]} e outros"
+
+    @property
     def nome(self) -> str:
-        return f"{self.artista} - {self.titulo}" if self.artista else self.titulo
+        return f"{self.artista_curto} - {self.titulo}" if self.artista else self.titulo
 
 
 @dataclass
@@ -225,7 +232,9 @@ def capa_da_faixa(spotify_id: str | None) -> str | None:
                          params={"url": f"https://open.spotify.com/track/{spotify_id}"},
                          headers={"User-Agent": UA}, timeout=15)
         if r.ok:
-            return r.json().get("thumbnail_url")
+            url = r.json().get("thumbnail_url")
+            # oEmbed devolve 300px; o mesmo id em 640px usa outro prefixo
+            return url.replace("ab67616d00001e02", "ab67616d0000b273") if url else None
     except Exception:  # noqa: BLE001
         pass
     return None

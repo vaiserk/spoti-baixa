@@ -32,12 +32,35 @@ jobs:
             https://open.spotify.com/playlist/37i9dQZEVXbMXbN3EUUhlg \
             https://open.spotify.com/playlist/6UeSakyzhiEt4NB3UAd6NQ \
             https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy \
-            https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT ; do
+            https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT \
+            https://open.spotify.com/playlist/37i9dQZF1DX4UtSsGT1Sbe \
+            https://open.spotify.com/playlist/37i9dQZF1DX4o1oenSJRJd ; do
             python -m spotibaixa.spotify "$u" || echo "FALHOU: $u"
           done
 
+  ffmpeg:
+    name: FFmpeg enxuto
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: ffbuild/ffmpeg.exe
+          key: ffmpeg-min-${{ hashFiles('build/ffmpeg_minimo.sh') }}
+      - name: Compilar
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q mingw-w64 nasm
+          bash build/ffmpeg_minimo.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg
+          path: ffbuild/ffmpeg.exe
+
   windows:
     name: App Windows
+    needs: ffmpeg
     runs-on: windows-latest
     defaults:
       run:
@@ -51,13 +74,14 @@ jobs:
       - name: Dependências
         run: pip install pyinstaller pillow "yt-dlp[default]" mutagen requests
 
-      - name: Baixar FFmpeg e QuickJS
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg
+          path: bin
+
+      - name: Baixar QuickJS
         run: |
           $ProgressPreference = 'SilentlyContinue'
-          New-Item -ItemType Directory -Force bin | Out-Null
-          Invoke-WebRequest https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip -OutFile ffmpeg.zip
-          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-tmp
-          Get-ChildItem ffmpeg-tmp -Recurse -Include ffmpeg.exe | Copy-Item -Destination bin
           Invoke-WebRequest https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-windows-x86_64.exe -OutFile bin\qjs.exe
           Get-ChildItem bin | Format-Table Name, Length
           bin\ffmpeg.exe -version | Select-Object -First 1
@@ -83,6 +107,12 @@ jobs:
           Get-Content checagem.json
           $j = Get-Content checagem.json | ConvertFrom-Json
           if (-not $j.yt_dlp -or -not $j.ejs -or $j.ffmpeg -eq "FALTANDO") { throw "autoteste falhou" }
+          # conversão local com o FFmpeg enxuto (wav -> mp3 / m4a), independe do YouTube
+          python -c "import wave,math,struct;w=wave.open('t.wav','wb');w.setnchannels(2);w.setsampwidth(2);w.setframerate(44100);w.writeframes(b''.join(struct.pack('<hh',int(8000*math.sin(i/20)),0) for i in range(88200)));w.close()"
+          dist\SpotiBaixa\bin\ffmpeg.exe -hide_banner -loglevel error -y -i t.wav -vn -acodec libmp3lame -b:a 192k t.mp3
+          dist\SpotiBaixa\bin\ffmpeg.exe -hide_banner -loglevel error -y -i t.wav -vn -acodec aac -b:a 160k -f ipod t.m4a
+          Get-ChildItem t.mp3, t.m4a | Format-Table Name, Length
+          if ((Get-Item t.mp3).Length -lt 10000 -or (Get-Item t.m4a).Length -lt 10000) { throw "ffmpeg enxuto falhou" }
           "{0:N1} MB" -f ((Get-ChildItem dist\SpotiBaixa -Recurse | Measure-Object Length -Sum).Sum / 1MB)
 
       - name: Instalador (Inno Setup) e portátil

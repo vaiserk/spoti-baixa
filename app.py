@@ -430,6 +430,23 @@ def checar(saida: str):
         r["busca"] = [(e.get("title"), e.get("duration")) for e in ents]
     except Exception as e:  # noqa: BLE001
         r["erro"] = f"{type(e).__name__}: {e}"
+    # download de verdade (pode falhar no servidor do GitHub se o YouTube bloquear)
+    try:
+        import tempfile
+        from spotibaixa.spotify import ler_texto
+        for fmt in ("mp3", "m4a"):
+            col = ler_texto("Tim Maia - Azul da Cor do Mar", "Teste")
+            col.faixas[0].duracao = 199
+            st = []
+            t = Trabalho(col, Opcoes(pasta_base=Path(tempfile.mkdtemp()), formato=fmt, simultaneas=1),
+                         ao_status=lambda i, s: st.append(s), ao_log=lambda m: None,
+                         ao_fim=lambda res: r.__setitem__(f"download_{fmt}", res))
+            t._rodar()
+            arqs = [(p.name, p.stat().st_size) for p in t.pasta.iterdir()]
+            r[f"download_{fmt}_arquivos"] = arqs
+            r[f"download_{fmt}_status"] = st[-3:]
+    except Exception as e:  # noqa: BLE001
+        r["download_erro"] = f"{type(e).__name__}: {e}"
     Path(saida).write_text(json.dumps(r, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
 
 
