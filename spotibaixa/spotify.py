@@ -127,41 +127,6 @@ def _id_da_uri(uri: str | None) -> str | None:
     return None
 
 
-def _mais_faixas_api(s: requests.Session, token: str, pid: str, inicio: int, total: int,
-                     log=print) -> list[Faixa]:
-    """Playlists grandes: o embed só mostra parte; tenta buscar o resto com o token anônimo."""
-    extra: list[Faixa] = []
-    offset = inicio
-    while offset < total:
-        r = s.get(f"https://api.spotify.com/v1/playlists/{pid}/tracks",
-                  params={"offset": offset, "limit": 100,
-                          "fields": "items(track(id,name,duration_ms,artists(name),album(name,images))),next"},
-                  headers={"Authorization": f"Bearer {token}"}, timeout=20)
-        if r.status_code != 200:
-            log(f"Spotify não liberou o resto da lista (HTTP {r.status_code}).")
-            break
-        dados = r.json()
-        itens = dados.get("items") or []
-        if not itens:
-            break
-        for it in itens:
-            t = (it or {}).get("track") or {}
-            if not t.get("name"):
-                continue
-            imgs = (t.get("album") or {}).get("images") or []
-            extra.append(Faixa(
-                titulo=t["name"],
-                artistas=[a["name"] for a in t.get("artists") or [] if a.get("name")],
-                duracao=(t.get("duration_ms") or 0) / 1000 or None,
-                spotify_id=t.get("id"),
-                album=(t.get("album") or {}).get("name"),
-                capa=imgs[0]["url"] if imgs else None))
-        offset += len(itens)
-        if not dados.get("next"):
-            break
-    return extra
-
-
 def ler_link(link: str, log=print) -> Colecao:
     m = LINK_RE.search(link or "")
     if not m:
@@ -196,28 +161,11 @@ def ler_link(link: str, log=print) -> Colecao:
             spotify_id=_id_da_uri(it.get("uri")), album=album_nome,
             capa=capa if tipo == "album" else None, numero=i))
 
-    # Playlist maior que o que o embed mostra?
-    total = None
-    for chave in ("totalCount", "total", "trackCount"):
-        v = _achar(ent, chave)
-        if isinstance(v, int):
-            total = v
-            break
-    if tipo == "playlist" and total and total > len(col.faixas):
-        token = _achar(dados, "accessToken")
-        if token:
-            log(f"Playlist tem {total} músicas; buscando as que faltam...")
-            try:
-                extra = _mais_faixas_api(s, token, sid, len(col.faixas), total, log)
-            except Exception as e:  # noqa: BLE001
-                log(f"Não deu pra buscar o resto: {e}")
-                extra = []
-            for f in extra:
-                f.numero = len(col.faixas) + 1
-                col.faixas.append(f)
-        if total > len(col.faixas):
-            col.aviso = (f"O Spotify só liberou {len(col.faixas)} de {total} músicas dessa playlist. "
-                         f"Dica: divida em playlists menores ou cole a lista em texto.")
+    # O embed público mostra no máximo 100 faixas.
+    if tipo == "playlist" and len(col.faixas) >= 100:
+        col.aviso = ("O Spotify só mostra as primeiras 100 músicas de uma playlist por link. "
+                     "Se a sua tiver mais, divida em playlists de até 100 ou cole o resto como "
+                     "lista em texto (Artista - Música).")
     if not col.faixas:
         raise ErroSpotify("A lista veio vazia (playlist privada ou gerada só pra você?).")
     return col

@@ -3,7 +3,7 @@ name: Build e publicar
 on:
   push:
     branches: [main]
-    paths-ignore: ["tests/**", ".github/workflows/diag.yml", "README.md"]
+    paths-ignore: ["README.md"]
   workflow_dispatch:
 
 permissions:

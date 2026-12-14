@@ -12,7 +12,7 @@ Música\SpotiBaixa\Nome da Playlist\
 **Baixar:** https://vaiserk.github.io/spoti-baixa — ou direto: [SpotiBaixa-Setup.exe](https://github.com/vaiserk/spoti-baixa/releases/latest/download/SpotiBaixa-Setup.exe)
 
 ## Como funciona
-- **Spotify:** lê a página pública de embed (sem conta, sem chave de API).
+- **Spotify:** lê a página pública de embed (sem conta, sem chave de API). Limite: 100 músicas por link de playlist.
 - **Busca:** `ytsearch8` no YouTube e escolhe pela pontuação de título + artista + duração (evita ao vivo, cover, remix, slowed...).
 - **Download:** biblioteca `yt_dlp` dentro do app, em threads (1–16 simultâneas). FFmpeg converte pra MP3 192k (ou M4A sem perda extra).
 - **Atualização:** o yt-dlp oficial (~3 MB) é baixado 1x por dia pra `%LOCALAPPDATA%\SpotiBaixa` e importado por cima do embutido.
