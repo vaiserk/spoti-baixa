@@ -276,7 +276,8 @@ class Trabalho:
                     ultimo_erro = e
                     if "429" in str(e) or "not a bot" in str(e):
                         time.sleep(8 + 6 * tentativa)
-                    self.ao_status(idx, f"Tentando outra versão ({tentativa + 2}/3)...")
+                    if tentativa + 1 < min(3, len(candidatos)):
+                        self.ao_status(idx, f"Tentando outra versão ({tentativa + 2}/3)...")
             raise ultimo_erro or RuntimeError("falhou")
         except Cancelado:
             self.ao_status(idx, "Cancelado")
