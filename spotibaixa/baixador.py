@@ -118,7 +118,7 @@ def _erro_amigavel(e: Exception) -> str:
     m = str(e)
     m = re.sub(r"\x1b\[[0-9;]*m", "", m).replace("ERROR: ", "")
     if "Sign in to confirm" in m or "not a bot" in m:
-        return "YouTube pediu verificação anti-robô (diminua as simultâneas e tente depois)"
+        return "YouTube pediu verificação anti-robô (parei; tente mais tarde)"
     if "429" in m:
         return "YouTube limitou (muitos pedidos). Tente com menos simultâneas"
     if "ffmpeg" in m.lower() and "not found" in m.lower():
@@ -128,8 +128,88 @@ def _erro_amigavel(e: Exception) -> str:
     return m.strip().splitlines()[-1][:160] if m.strip() else type(e).__name__
 
 
+def _eh_verificacao(e: Exception) -> bool:
+    m = str(e)
+    return "not a bot" in m or "Sign in to confirm you" in m and "bot" in m
+
+
+def _eh_limite(e: Exception) -> bool:
+    return "429" in str(e)
+
+
 class Cancelado(Exception):
     pass
+
+
+class Parado(Exception):
+    """O YouTube pediu verificação: nenhuma música nova começa."""
+
+
+class Rampa:
+    """Subida gradual: começa com 1 download e sobe 1, 2, 3, 4... até o máximo.
+
+    Sobe um nível depois de uma rodada inteira sem erro (2 músicas no nível 2, 3 no
+    nível 3...). Se o YouTube avisar que são muitos pedidos (429), cai pela metade e
+    descansa antes de continuar. Se pedir verificação, parar() encerra a fila.
+    """
+
+    def __init__(self, maximo: int, gradual: bool = True, ao_mudar=None, descanso: float = 30):
+        self.maximo = max(1, maximo)
+        self.nivel = 1 if gradual else self.maximo
+        self.ao_mudar = ao_mudar or (lambda nivel, motivo: None)
+        self.descanso = descanso
+        self._cond = threading.Condition()
+        self._ativas = self._seguidas = 0
+        self._livre_em = 0.0
+        self.parada = False
+
+    def entrar(self, cancelado: threading.Event) -> None:
+        with self._cond:
+            while True:
+                if cancelado.is_set():
+                    raise Cancelado()
+                if self.parada:
+                    raise Parado()
+                falta = self._livre_em - time.monotonic()
+                if self._ativas < self.nivel and falta <= 0:
+                    self._ativas += 1
+                    return
+                self._cond.wait(min(0.5, falta) if falta > 0 else 0.5)
+
+    def sair(self, deu_certo: bool) -> None:
+        subiu = 0
+        with self._cond:
+            self._ativas -= 1
+            if deu_certo and not self.parada:
+                self._seguidas += 1
+                if self._seguidas >= self.nivel and self.nivel < self.maximo:
+                    self.nivel += 1
+                    self._seguidas = 0
+                    subiu = self.nivel
+            elif not deu_certo:
+                self._seguidas = 0
+            self._cond.notify_all()
+        if subiu:
+            self.ao_mudar(subiu, "subiu")
+
+    def frear(self) -> None:
+        with self._cond:
+            agora = time.monotonic()
+            if agora < self._livre_em:      # várias músicas levaram o mesmo aviso: freia uma vez só
+                return
+            self.nivel = max(1, self.nivel // 2)
+            self._seguidas = 0
+            self._livre_em = agora + self.descanso
+            nivel = self.nivel
+        self.ao_mudar(nivel, "freou")
+
+    def parar(self) -> None:
+        with self._cond:
+            ja = self.parada
+            self.parada = True
+            self._cond.notify_all()
+        if not ja:
+            self.ao_mudar(0, "parou")
 
 
 class _LogMudo:
@@ -195,7 +275,8 @@ def marcar(arquivo: Path, f: Faixa, album: str, capa: bytes | None, total: int) 
 class Opcoes:
     pasta_base: Path
     formato: str = "mp3"          # mp3 | m4a
-    simultaneas: int = 5
+    simultaneas: int = 5          # máximo ao mesmo tempo
+    gradual: bool = True          # começa em 1 e vai subindo até o máximo
     numerar: bool = True
     qualidade_mp3: str = "192"
 
@@ -214,7 +295,10 @@ class Trabalho:
         self.arquivos: dict[int, Path] = {}
         self.falhas: list[str] = []
         self._trava = threading.Lock()
-        self._ultimo_429 = 0.0
+        self.rampa = Rampa(max(1, min(int(op.simultaneas), 16)), op.gradual, self._mudou_nivel)
+        # conversão tem fila própria, com o dobro do limite de downloads: assim que o áudio
+        # chega, a vaga de download fica livre pra próxima música
+        self._conversoes = threading.BoundedSemaphore(2 * self.rampa.maximo)
         self._local = threading.local()      # YoutubeDL reaproveitado por thread
         self._ydls: list = []
         self._capas: dict[str, Future] = {}  # url -> bytes (baixa cada capa 1 vez)
@@ -227,6 +311,15 @@ class Trabalho:
         if self.op.numerar and f.numero and len(self.col.faixas) > 1:
             base = f"{f.numero:0{larg}d} - {base}"
         return self.pasta / (nome_arquivo(base) + "." + self.op.formato)
+
+    def _mudou_nivel(self, nivel: int, motivo: str):
+        if motivo == "subiu":
+            self.ao_log(f"Tudo certo: subindo para {nivel} ao mesmo tempo")
+        elif motivo == "freou":
+            self.ao_log(f"YouTube pediu calma: descansando {self.rampa.descanso:.0f}s e "
+                        f"voltando com {nivel} ao mesmo tempo")
+        else:
+            self.ao_log("YouTube pediu verificação anti-robô: parei de baixar")
 
     def iniciar(self) -> threading.Thread:
         t = threading.Thread(target=self._rodar, daemon=True)
@@ -242,7 +335,7 @@ class Trabalho:
             yt_dlp = motor_ytdlp.carregar(self.ao_log)
             self.pasta.mkdir(parents=True, exist_ok=True)
             self.ao_log(f"Pasta: {self.pasta}")
-            n = max(1, min(int(self.op.simultaneas), 16))
+            n = 3 * self.rampa.maximo      # até N baixando + 2N convertendo
             try:
                 with ThreadPoolExecutor(max_workers=n) as pool:
                     list(pool.map(lambda i: self._uma(yt_dlp, i), range(len(self.col.faixas))))
@@ -260,7 +353,7 @@ class Trabalho:
         ja = sum(1 for v in self.resultado.values() if v == "existia")
         resumo = {"ok": ok, "existia": ja, "falhou": len(self.falhas), "total": len(self.col.faixas),
                   "pasta": str(self.pasta), "segundos": int(time.time() - ini),
-                  "cancelado": self.cancelado.is_set()}
+                  "cancelado": self.cancelado.is_set(), "verificacao": self.rampa.parada}
         self.ao_fim(resumo)
 
     def _uma(self, yt_dlp, idx: int):
@@ -274,6 +367,52 @@ class Trabalho:
             self.arquivos[idx] = destino
             self.ao_status(idx, "✔ Já tinha")
             return
+        try:
+            self._pegar_vaga()
+        except Cancelado:
+            self.ao_status(idx, "Cancelado")
+            return
+        except Parado:
+            self._falhou(idx, f, "Nem tentei: o YouTube pediu verificação anti-robô antes")
+            return
+        try:
+            self._tentar(yt_dlp, idx, f, destino)
+        finally:
+            self._soltar_vaga(False)
+            self._soltar_conversao()
+
+    # ---- vagas: cada thread segura OU uma de download OU uma de conversão
+    def _pegar_vaga(self):
+        self._soltar_conversao()
+        if not getattr(self._local, "vaga", False):
+            self.rampa.entrar(self.cancelado)
+            self._local.vaga = True
+
+    def _soltar_vaga(self, certo: bool):
+        if getattr(self._local, "vaga", False):
+            self._local.vaga = False
+            self.rampa.sair(certo)
+
+    def _soltar_conversao(self):
+        if getattr(self._local, "convertendo", False):
+            self._local.convertendo = False
+            self._conversoes.release()
+
+    def _passar_pra_conversao(self):
+        """O áudio terminou de chegar: libera o download e entra na fila de conversão."""
+        self._soltar_vaga(True)
+        while not getattr(self._local, "convertendo", False):
+            if self.cancelado.is_set():
+                raise Cancelado()
+            self._local.convertendo = self._conversoes.acquire(timeout=0.5)
+
+    def _falhou(self, idx: int, f: Faixa, msg: str):
+        self.resultado[idx] = "falhou"
+        with self._trava:
+            self.falhas.append(f"{f.nome}  →  {msg}")
+        self.ao_status(idx, f"✖ {msg}")
+
+    def _tentar(self, yt_dlp, idx: int, f: Faixa, destino: Path) -> None:
         capa = self._pool_capa.submit(self._capa_da, f)  # em paralelo com busca+download
         t0 = time.time()
         try:
@@ -285,30 +424,36 @@ class Trabalho:
             for tentativa, ent in enumerate(candidatos[:3]):
                 if self.cancelado.is_set():
                     raise Cancelado()
+                if self.rampa.parada and ultimo_erro:
+                    break
                 try:
                     self._baixar(yt_dlp, idx, f, ent, destino, capa)
                     self.resultado[idx] = "ok"
                     self.arquivos[idx] = destino
                     self.ao_status(idx, f"✔ Pronto  ·  {time.time() - t0:.0f}s")
                     return
-                except Cancelado:
+                except (Cancelado, Parado):
                     raise
                 except Exception as e:  # noqa: BLE001
                     ultimo_erro = e
-                    if ("429" in str(e) or "not a bot" in str(e)) and \
-                            self.cancelado.wait(8 + 6 * tentativa):
-                        raise Cancelado()
+                    if _eh_verificacao(e):
+                        raise                       # não insiste: para a fila inteira
+                    if _eh_limite(e):
+                        self.rampa.frear()
+                        self.ao_status(idx, "YouTube pediu calma, esperando...")
+                        if self.cancelado.wait(self.rampa.descanso):
+                            raise Cancelado()
                     if tentativa + 1 < min(3, len(candidatos)):
                         self.ao_status(idx, f"Tentando outra versão ({tentativa + 2}/3)...")
             raise ultimo_erro or RuntimeError("falhou")
         except Cancelado:
             self.ao_status(idx, "Cancelado")
+        except Parado:
+            self._falhou(idx, f, "Nem tentei de novo: o YouTube pediu verificação anti-robô antes")
         except Exception as e:  # noqa: BLE001
-            msg = _erro_amigavel(e)
-            self.resultado[idx] = "falhou"
-            with self._trava:
-                self.falhas.append(f"{f.nome}  →  {msg}")
-            self.ao_status(idx, f"✖ {msg}")
+            if _eh_verificacao(e):
+                self.rampa.parar()
+            self._falhou(idx, f, _erro_amigavel(e))
 
     # ---- YoutubeDL reaproveitado: 1 por thread e por tipo (mantém conexões
     #      keep-alive, player JS em memória e detecção de runtime/ffmpeg)
@@ -371,6 +516,8 @@ class Trabalho:
             if tot:
                 self.ao_status(idx, f"Baixando {int(d.get('downloaded_bytes', 0) * 100 / tot)}%")
         elif d.get("status") == "finished":
+            self.ao_status(idx, "Na fila pra converter...")
+            self._passar_pra_conversao()
             self.ao_status(idx, "Convertendo..." if self.op.formato == "mp3" else "Finalizando...")
 
     # ---- capa: começa junto com a busca; mesma URL (álbum) baixa uma vez só
@@ -400,9 +547,13 @@ class Trabalho:
                 info = self._ydl(yt_dlp, tipo).extract_info(f"ytsearch8:{consulta}", download=False)
                 if (info or {}).get("entries"):
                     break
-            except Exception:  # noqa: BLE001
-                if tentativa == 2:
+            except Exception as e:  # noqa: BLE001
+                if tentativa == 2 or _eh_verificacao(e):
                     raise
+                if _eh_limite(e):
+                    self.rampa.frear()
+                    if self.cancelado.wait(self.rampa.descanso):
+                        raise Cancelado()
                 if self.cancelado.wait(1 + 2 * tentativa):
                     raise Cancelado()
         ents = [e for e in (info or {}).get("entries") or [] if e and e.get("id")]
@@ -419,6 +570,7 @@ class Trabalho:
             for tipo in ("rapido", "padrao"):
                 shutil.rmtree(tmp, ignore_errors=True)
                 tmp.mkdir(parents=True, exist_ok=True)
+                self._pegar_vaga()          # já tem, a não ser que a conversão anterior tenha falhado
                 self.ao_status(idx, "Baixando...")
                 try:
                     self._ydl(yt_dlp, tipo).download([url])

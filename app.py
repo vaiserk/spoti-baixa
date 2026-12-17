@@ -169,7 +169,9 @@ class App:
         self.simul = tk.IntVar(value=int(self.args.simultaneas or self.cfg.get("simultaneas", 5)))
         ttk.Spinbox(linha, from_=1, to=16, width=4, textvariable=self.simul,
                     state="readonly").pack(side="right", padx=(6, 0))
-        ttk.Label(linha, text="Simultâneas").pack(side="right", padx=(14, 0))
+        ttk.Label(linha, text="Simultâneas (até)").pack(side="right", padx=(14, 0))
+        self.gradual = tk.BooleanVar(value=bool(self.cfg.get("gradual", True)) and not self.args.direto)
+        ttk.Checkbutton(linha, text="Subir aos poucos", variable=self.gradual).pack(side="right", padx=(14, 0))
         self.formato = tk.StringVar(value=(self.args.formato or self.cfg.get("formato", "mp3")).upper())
         ttk.Combobox(linha, values=["MP3", "M4A"], width=6, textvariable=self.formato,
                      state="readonly").pack(side="right", padx=6)
@@ -509,9 +511,11 @@ class App:
         self.col.nome = self.nome_var.get().strip() or self.col.nome
         self.cfg.update(pasta=self.pasta.get(), formato=self.formato.get().lower(),
                         simultaneas=int(self.simul.get()))
+        if not self.args.direto:            # --direto vale só pra esta execução
+            self.cfg["gradual"] = bool(self.gradual.get())
         self._salvar_ia()
         op = Opcoes(pasta_base=Path(self.pasta.get()), formato=self.formato.get().lower(),
-                    simultaneas=int(self.simul.get()))
+                    simultaneas=int(self.simul.get()), gradual=bool(self.gradual.get()))
         for i in self.tv.get_children():
             self.tv.set(i, "status", "Na fila")
             self.tv.item(i, tags=())
@@ -529,7 +533,9 @@ class App:
             if not self.pronto_ytdlp.is_set():
                 self.log("Esperando o yt-dlp ficar pronto...")
                 self.pronto_ytdlp.wait()
-            self.log(f"Baixando {len(self.col.faixas)} músicas, {op.simultaneas} de cada vez...")
+            ritmo = (f"começando com 1 e subindo até {op.simultaneas}" if op.gradual and op.simultaneas > 1
+                     else f"{op.simultaneas} de cada vez")
+            self.log(f"Baixando {len(self.col.faixas)} músicas, {ritmo}...")
             self.trabalho.iniciar()
         threading.Thread(target=comecar, daemon=True).start()
 
@@ -565,7 +571,11 @@ class App:
         if self.args.fechar:
             self.fechar()
             return
-        if r["falhou"]:
+        if r.get("verificacao"):
+            messagebox.showwarning("SpotiBaixa", txt + "\n\nO YouTube pediu verificação anti-robô, então parei. "
+                                   "O que já baixou está salvo. Tente de novo mais tarde: "
+                                   "ele pula o que já tem e continua do resto.")
+        elif r["falhou"]:
             messagebox.showwarning("SpotiBaixa", txt + "\n\nA lista das que falharam ficou em "
                                    "_nao_baixadas.txt dentro da pasta. Clique em Baixar de novo "
                                    "pra tentar só elas.")
@@ -641,7 +651,8 @@ def main():
     ap.add_argument("--nome", help="nome da pasta")
     ap.add_argument("--pasta", help="pasta base onde salvar")
     ap.add_argument("--formato", choices=["mp3", "m4a"])
-    ap.add_argument("--simultaneas", type=int)
+    ap.add_argument("--simultaneas", type=int, help="máximo ao mesmo tempo")
+    ap.add_argument("--direto", action="store_true", help="já começa no máximo, sem subir aos poucos")
     ap.add_argument("--iniciar", action="store_true", help="começa a baixar sozinho")
     ap.add_argument("--fechar", action="store_true", help="fecha quando terminar")
     ap.add_argument("--sem-ia", action="store_true", help="não usa a IA nas listas digitadas")

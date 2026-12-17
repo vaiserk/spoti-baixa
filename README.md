@@ -14,7 +14,7 @@ Música\SpotiBaixa\Nome da Playlist\
 ## Como funciona
 - **Spotify:** lê a página pública de embed (sem conta, sem chave de API). Limite: 100 músicas por link de playlist.
 - **Busca:** `ytsearch8` no YouTube e escolhe pela pontuação de título + artista + duração (evita ao vivo, cover, remix, slowed...).
-- **Download:** biblioteca `yt_dlp` dentro do app, em threads (1–16 simultâneas). FFmpeg converte pra MP3 192k (ou M4A sem perda extra).
+- **Download:** biblioteca `yt_dlp` dentro do app, em threads (1–16 simultâneas). Sobe aos poucos: começa com 1 e vai a 2, 3, 4... até o máximo escolhido; freia se o YouTube limitar (429) e para se ele pedir verificação anti-robô. A conversão tem fila própria, com o dobro do limite de downloads. FFmpeg converte pra MP3 192k (ou M4A sem perda extra).
 - **Atualização:** o yt-dlp oficial (~3 MB) é baixado 1x por dia pra `%LOCALAPPDATA%\SpotiBaixa` e importado por cima do embutido.
 - **JS do YouTube:** usa Deno/Node se tiver instalado; senão o QuickJS embutido (~2 MB).
 - Rodou de novo na mesma playlist? Pula o que já existe.
